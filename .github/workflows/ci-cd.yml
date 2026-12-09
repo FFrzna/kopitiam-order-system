@@ -1,0 +1,158 @@
+name: Kopitiam Quick-Order CI/CD
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  stage-1-lint-and-test:
+    name: Stage 1 - Lint & Unit Tests
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_USER: ${{ vars.POSTGRES_USER || 'kopitiam' }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'kopitiam_ci_secret' }}
+      POSTGRES_DB: ${{ vars.POSTGRES_DB || 'kopitiam_db' }}
+      DATABASE_URL: postgresql://${{ vars.POSTGRES_USER || 'kopitiam' }}:${{ secrets.POSTGRES_PASSWORD || 'kopitiam_ci_secret' }}@localhost:5432/${{ vars.POSTGRES_DB || 'kopitiam_db' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate required environment variables (fail fast)
+        run: |
+          for var in POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB DATABASE_URL; do
+            if [ -z "${!var:-}" ]; then
+              echo "FATAL: Required environment variable $var is missing."
+              exit 1
+            fi
+          done
+          echo "All required environment variables are present."
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: backend/package.json
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Run ESLint
+        working-directory: backend
+        run: npm run lint
+
+      - name: Run Jest unit tests
+        working-directory: backend
+        run: npm test
+
+  stage-2-container-integration:
+    name: Stage 2 - Container Integration E2E
+    runs-on: ubuntu-latest
+    needs: stage-1-lint-and-test
+    env:
+      POSTGRES_USER: ${{ vars.POSTGRES_USER || 'kopitiam' }}
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD || 'kopitiam_ci_secret' }}
+      POSTGRES_DB: ${{ vars.POSTGRES_DB || 'kopitiam_db' }}
+      PORT: '3000'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Spin up stack with Docker Compose
+        run: docker compose up -d --build --wait
+
+      - name: Verify backend health endpoint
+        run: |
+          curl -f http://localhost:3000/health
+
+      - name: Run live POST /api/orders + GET /api/orders E2E test
+        run: |
+          set -euo pipefail
+
+          echo "Checking seeded menu..."
+          curl -fsS http://localhost:3000/api/menu | grep -q "Nasi Lemak Ayam Berempah"
+
+          echo "Submitting live order..."
+          HTTP_CODE=$(curl -sS -o /tmp/order_resp.json -w "%{http_code}" \
+            -X POST http://localhost:3000/api/orders \
+            -H "Content-Type: application/json" \
+            -d '{"customerName":"CI E2E Tester","pickupTime":"09:30","items":[{"menuItemId":1,"quantity":2}]}')
+
+          cat /tmp/order_resp.json
+          test "$HTTP_CODE" -eq 201
+
+          echo "Verifying order exists in GET /api/orders..."
+          curl -fsS http://localhost:3000/api/orders | grep -q "CI E2E Tester"
+
+      - name: Teardown Docker Compose stack and volumes
+        if: always()
+        run: docker compose down -v
+
+  stage-3-publish-and-mobile-artifact:
+    name: Stage 3 - Publish Image & Expo Web Artifact
+    runs-on: ubuntu-latest
+    needs: stage-2-container-integration
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare lowercase image repository name
+        id: meta
+        run: |
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')/backend"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry (ghcr.io)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:sha-${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:v1.0.${{ github.run_number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Setup Node.js 20 for Mobile build
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install mobile dependencies and export Expo web bundle
+        working-directory: mobile
+        env:
+          EXPO_PUBLIC_API_URL: ${{ vars.EXPO_PUBLIC_API_URL || 'http://localhost:3000' }}
+        run: |
+          npm install
+          npx expo export --platform web --output-dir dist
+
+      - name: Upload Expo web bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kopitiam-mobile-web-dist
+          path: mobile/dist
+          retention-days: 14
