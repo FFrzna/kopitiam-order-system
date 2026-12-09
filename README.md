@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # Kopitiam Quick-Order
 
 A production-ready full-stack DevOps application for a Malaysian kopitiam pickup ordering system, featuring atomic PostgreSQL row-level stock locking (`SELECT ... FOR UPDATE`), an Expo React Native mobile/web client, multi-stage Docker containerization, and a 3-stage GitHub Actions CI/CD pipeline.
@@ -167,3 +168,6 @@ npx expo export --platform web --output-dir dist
 - **Port `3000` already in use**: Set `PORT=3001` in `.env` (and update `EXPO_PUBLIC_API_URL=http://localhost:3001`) before running `docker compose up -d`.
 - **HTTP `409 Conflict` when placing an order**: Either the item was marked sold out by an operator or concurrent orders depleted stock below the requested quantity. Refresh the menu or restock via Operator View.
 - **Expo client cannot reach backend on physical device**: Replace `localhost` in `EXPO_PUBLIC_API_URL` with your host machine's LAN IP address (e.g., `http://192.168.1.50:3000`).
+=======
+# kopitiam-order-system
+>>>>>>> ba7976b4bf58e7564b373601e01f402b0ee81721
